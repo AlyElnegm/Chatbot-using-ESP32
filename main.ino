@@ -2,27 +2,71 @@
 #include <WebServer.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <ESPmDNS.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <time.h>
 #include "secrets.h"
 
 // ================= USER SETTINGS =================
 const char* ssid = WIFI_SSID;
 const char* password = WIFI_PASS;
 const String apiKey = GEMINI_API_KEY;
+
+// Timezone offset in seconds (Egypt Standard Time = UTC+2 = 7200s)
+const long gmtOffset_sec = 7200;
+const int daylightOffset_sec = 0;
 // =================================================
 
 #define BUTTON_PIN 4
 #define LED_PIN 2
-// Set LCD address to 0x27 (or 0x3F if 0x27 doesn't show text)
+
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 WebServer server(80);
 
-volatile bool hardwareButtonPressed = false;
-unsigned long lastDebounceTime = 0;
+// Custom 5x8 LCD Pixel Icons (Moods)
+byte faceHappy[8] = {
+  0b00000, 0b01010, 0b01010, 0b00000,
+  0b10001, 0b01110, 0b00000, 0b00000
+};
+byte faceThink[8] = {
+  0b00000, 0b01010, 0b00000, 0b00100,
+  0b01010, 0b00100, 0b00000, 0b00000
+};
+byte faceAngry[8] = {
+  0b10001, 0b01010, 0b00000, 0b01110,
+  0b10001, 0b00000, 0b00000, 0b00000
+};
+byte faceLove[8] = {
+  0b01010, 0b11111, 0b11111, 0b01110,
+  0b00100, 0b10001, 0b01110, 0b00000
+};
 
-// HTML + JavaScript Webpage hosted on the ESP32
+int currentMood = 0; // 0 = Happy, 1 = Thinking, 2 = Angry, 3 = Love
+
+// Scrolling LCD State
+String lcdLine1 = "";
+String lcdScrollText = "";
+int scrollPos = 0;
+unsigned long lastScrollTime = 0;
+
+// Button State (Short Tap vs. 1.5s Long Press)
+volatile bool hardwareButtonPressed = false;
+bool btnWasDown = false;
+unsigned long btnDownTime = 0;
+bool longPressHandled = false;
+
+// Rolling Conversation Memory (8 messages = 4 turns)
+const int MAX_HISTORY = 8;
+struct ChatTurn {
+  String role;
+  String text;
+};
+ChatTurn chatHistory[MAX_HISTORY];
+int historyCount = 0;
+
+// Webpage with Continuous Loop Mode, Reliable TTS, and Typed Input
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
@@ -30,70 +74,170 @@ const char index_html[] PROGMEM = R"rawliteral(
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ESP32 Voice Bot</title>
   <style>
-    body { font-family: sans-serif; background: #121212; color: #fff; text-align: center; padding: 20px; }
-    #chat { max-width: 500px; margin: 20px auto; text-align: left; background: #1e1e1e; padding: 15px; border-radius: 10px; height: 300px; overflow-y: auto; }
+    body { font-family: sans-serif; background: #121212; color: #fff; text-align: center; padding: 15px; margin: 0; }
+    #chat { max-width: 500px; margin: 15px auto; text-align: left; background: #1e1e1e; padding: 15px; border-radius: 10px; height: 280px; overflow-y: auto; }
     .user { color: #4fc3f7; margin: 8px 0; }
     .bot { color: #81c784; margin: 8px 0; }
-    button { background: #00e676; color: #000; border: none; padding: 15px 30px; font-size: 18px; font-weight: bold; border-radius: 50px; cursor: pointer; }
-    button:active { background: #00c853; }
-    #status { color: #aaa; margin-top: 10px; font-size: 14px; }
+    .controls { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
+    button { background: #00e676; color: #000; border: none; padding: 12px 18px; font-size: 15px; font-weight: bold; border-radius: 50px; cursor: pointer; }
+    button.secondary { background: #333; color: #fff; }
+    button.active-mode { background: #29b6f6; color: #000; }
+    #textForm { max-width: 500px; margin: 10px auto; display: flex; gap: 8px; }
+    #textInput { flex: 1; padding: 12px; border-radius: 25px; border: 1px solid #444; background: #1e1e1e; color: #fff; font-size: 16px; }
+    #status { color: #aaa; margin-top: 8px; font-size: 14px; }
   </style>
 </head>
 <body>
   <h2>ESP32 AI Assistant</h2>
-  <button id="talkBtn" onclick="startListening()">Tap or Press Button to Talk</button>
+  <div class="controls">
+    <button id="talkBtn" onclick="unlockAndListen()">Talk</button>
+    <button id="loopBtn" class="secondary" onclick="toggleLoop()">Loop: OFF</button>
+    <button id="ttsBtn" class="secondary" onclick="toggleTTS()">Voice: ON</button>
+    <button class="secondary" onclick="clearMemory()">Clear</button>
+  </div>
   <div id="status">Ready</div>
   <div id="chat"></div>
+
+  <form id="textForm" onsubmit="sendTyped(event)">
+    <input id="textInput" type="text" placeholder="Or type a message..." autocomplete="off">
+    <button type="submit">Send</button>
+  </form>
 
   <script>
     const chat = document.getElementById('chat');
     const status = document.getElementById('status');
+    const ttsBtn = document.getElementById('ttsBtn');
+    const loopBtn = document.getElementById('loopBtn');
+
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    const recognition = new SpeechRecognition();
-    recognition.lang = 'en-US';
+    const recognition = SpeechRecognition ? new SpeechRecognition() : null;
+    if (recognition) recognition.lang = 'en-US';
+
+    let ttsEnabled = true;
+    let loopEnabled = false;
+    let isListening = false;
+    let selectedVoice = null;
+
+    function loadVoices() {
+      const voices = window.speechSynthesis.getVoices();
+      if (voices.length > 0) {
+        selectedVoice = voices.find(v => v.lang.startsWith('en') && v.name.includes('Google'))
+                     || voices.find(v => v.lang.startsWith('en'))
+                     || voices[0];
+      }
+    }
+    loadVoices();
+    window.speechSynthesis.onvoiceschanged = loadVoices;
+
+    function toggleLoop() {
+      loopEnabled = !loopEnabled;
+      loopBtn.innerText = loopEnabled ? "Loop: ON" : "Loop: OFF";
+      loopBtn.className = loopEnabled ? "active-mode" : "secondary";
+      if (loopEnabled) unlockAndListen();
+    }
+
+    function toggleTTS() {
+      ttsEnabled = !ttsEnabled;
+      ttsBtn.innerText = ttsEnabled ? "Voice: ON" : "Voice: OFF";
+      if (!ttsEnabled) window.speechSynthesis.cancel();
+      else speak("Voice enabled", false);
+    }
+
+    async function clearMemory() {
+      await fetch('/clear');
+      chat.innerHTML = '';
+      status.innerText = "Memory Cleared!";
+    }
 
     function appendMsg(sender, text, cls) {
       chat.innerHTML += `<div class="${cls}"><b>${sender}:</b> ${text}</div>`;
       chat.scrollTop = chat.scrollHeight;
     }
 
-    function speak(text) {
+    function speak(text, autoListenAfter) {
+      if (!ttsEnabled || !('speechSynthesis' in window)) {
+        if (autoListenAfter && loopEnabled) setTimeout(startListening, 400);
+        return;
+      }
       window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
+      const cleanText = text.replace(/[*#_`]/g, '');
+      const utterance = new SpeechSynthesisUtterance(cleanText);
+      if (selectedVoice) utterance.voice = selectedVoice;
+      utterance.onend = () => {
+        if (autoListenAfter && loopEnabled) {
+          startListening();
+        }
+      };
       window.speechSynthesis.speak(utterance);
     }
 
-    function startListening() {
-      status.innerText = "Listening...";
-      recognition.start();
-    }
-
-    recognition.onresult = async (event) => {
-      const userText = event.results[0][0].transcript;
+    async function sendMessage(userText) {
+      if (!userText.trim()) return;
       appendMsg("You", userText, "user");
       status.innerText = "ESP32 is thinking...";
+
+      // Stop continuous loop if user says goodbye/stop
+      const lower = userText.toLowerCase();
+      const stopLoop = lower.includes("stop listening") || lower === "stop" || lower.includes("goodbye");
+      if (stopLoop && loopEnabled) {
+        loopEnabled = false;
+        loopBtn.innerText = "Loop: OFF";
+        loopBtn.className = "secondary";
+      }
 
       try {
         const res = await fetch('/ask?msg=' + encodeURIComponent(userText));
         const reply = await res.text();
         appendMsg("Bot", reply, "bot");
         status.innerText = "Ready";
-        speak(reply);
+        speak(reply, !stopLoop);
       } catch (e) {
         status.innerText = "Error reaching ESP32";
       }
-    };
+    }
 
-    recognition.onerror = (e) => { status.innerText = "Mic error: " + e.error; };
+    function unlockAndListen() {
+      if ('speechSynthesis' in window) {
+        window.speechSynthesis.speak(new SpeechSynthesisUtterance(''));
+      }
+      startListening();
+    }
 
-    // Poll ESP32 every 400ms to check if the physical push button was pressed
+    function startListening() {
+      if (!recognition || isListening) return;
+      status.innerText = "Listening...";
+      try {
+        recognition.start();
+        isListening = true;
+      } catch (e) {}
+    }
+
+    function sendTyped(e) {
+      e.preventDefault();
+      const input = document.getElementById('textInput');
+      const text = input.value;
+      input.value = '';
+      sendMessage(text);
+    }
+
+    if (recognition) {
+      recognition.onresult = (event) => {
+        isListening = false;
+        const userText = event.results[0][0].transcript;
+        sendMessage(userText);
+      };
+      recognition.onerror = (e) => {
+        isListening = false;
+        status.innerText = "Mic: " + e.error;
+      };
+      recognition.onend = () => { isListening = false; };
+    }
+
     setInterval(async () => {
       try {
         const res = await fetch('/btn');
         const state = await res.text();
-        if (state === "1") {
-          startListening();
-        }
+        if (state === "1") startListening();
       } catch (e) {}
     }, 400);
   </script>
@@ -101,21 +245,48 @@ const char index_html[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
-void lcdPrint(String line1, String line2 = "") {
+// Update LCD with custom mood icon on top-right and smooth scrolling on row 2
+void setLCD(String topText, String bottomText, int mood = -1) {
+  if (mood >= 0 && mood <= 3) currentMood = mood;
+  lcdLine1 = topText.substring(0, 14);
+  lcdScrollText = bottomText;
+  scrollPos = 0;
+  lastScrollTime = millis();
+
   lcd.clear();
   lcd.setCursor(0, 0);
-  lcd.print(line1.substring(0, 16));
+  lcd.print(lcdLine1);
+  lcd.setCursor(15, 0);
+  lcd.write(byte(currentMood));
+
   lcd.setCursor(0, 1);
-  lcd.print(line2.substring(0, 16));
+  lcd.print(lcdScrollText.substring(0, 16));
 }
-// Store up to 8 messages (4 user + 4 bot turns) to protect ESP32 heap RAM
-const int MAX_HISTORY = 8;
-struct ChatTurn {
-  String role;  // "user" or "model"
-  String text;
-};
-ChatTurn chatHistory[MAX_HISTORY];
-int historyCount = 0;
+
+void updateLCDScroll() {
+  if (lcdScrollText.length() <= 16) return;
+  if (millis() - lastScrollTime >= 350) {
+    lastScrollTime = millis();
+    String padded = lcdScrollText + "    ";
+    String windowText = "";
+    for (int i = 0; i < 16; i++) {
+      windowText += padded[(scrollPos + i) % padded.length()];
+    }
+    lcd.setCursor(0, 1);
+    lcd.print(windowText);
+    scrollPos = (scrollPos + 1) % padded.length();
+  }
+}
+
+String getFormattedTime() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo, 100)) {
+    return "Time unavailable";
+  }
+  char timeStr[64];
+  strftime(timeStr, sizeof(timeStr), "%A, %B %d, %Y at %I:%M %p", &timeinfo);
+  return String(timeStr);
+}
 
 void addTurn(String role, String text) {
   if (historyCount < MAX_HISTORY) {
@@ -123,7 +294,6 @@ void addTurn(String role, String text) {
     chatHistory[historyCount].text = text;
     historyCount++;
   } else {
-    // Shift older messages out to make room for the newest one
     for (int i = 0; i < MAX_HISTORY - 1; i++) {
       chatHistory[i] = chatHistory[i + 1];
     }
@@ -131,8 +301,8 @@ void addTurn(String role, String text) {
     chatHistory[MAX_HISTORY - 1].text = text;
   }
 }
+
 String askGemini(String prompt) {
-  // Save the user's new message to history first
   addTurn("user", prompt);
 
   WiFiClientSecure client;
@@ -147,19 +317,17 @@ String askGemini(String prompt) {
 
     JsonDocument doc;
 
-    // Set persistent persona/length rules via systemInstruction
+    String currentTime = getFormattedTime();
     JsonObject sysInst = doc["systemInstruction"].to<JsonObject>();
     JsonArray sysParts = sysInst["parts"].to<JsonArray>();
-    // 1. Update your systemInstruction text inside askGemini():
     sysParts.add<JsonObject>()["text"] =
+      "You are a witty, sharp, slightly sassy AI companion running on an ESP32 microcontroller. "
       "Reply in 1 or 2 short, conversational sentences suitable for text-to-speech. "
-      "You also control an LED connected to the ESP32. "
-      "If the user asks to turn the light/LED on, end your reply with [LED_ON]. "
-      "If they ask to turn it off, end your reply with [LED_OFF]. "
-      "If they ask to blink or flash it, end your reply with [LED_BLINK]. "
-      "Only include a tag when the user asks to change the light.";
+      "Current local date and time: " + currentTime + ". "
+      "Hardware & Emotion Tags (append at the very end of your reply, never mention them aloud): "
+      "- Include [LED_ON] if asked to turn on the light/LED, [LED_OFF] to turn it off, or [LED_BLINK] to flash it. "
+      "- Always end with one mood tag matching your tone: [MOOD_HAPPY], [MOOD_ANGRY], or [MOOD_LOVE].";
 
-    // Pack the entire saved conversation history into "contents"
     JsonArray contents = doc["contents"].to<JsonArray>();
     for (int i = 0; i < historyCount; i++) {
       JsonObject msgObj = contents.add<JsonObject>();
@@ -180,9 +348,8 @@ String askGemini(String prompt) {
         https.end();
         if (replyText) {
           String replyStr = String(replyText);
-          addTurn("model", replyStr);
 
-          // Check for hardware action tags, execute them, and remove the tag from spoken text
+          // 1. Parse LED hardware commands
           if (replyStr.indexOf("[LED_ON]") != -1) {
             digitalWrite(LED_PIN, HIGH);
             replyStr.replace("[LED_ON]", "");
@@ -193,11 +360,24 @@ String askGemini(String prompt) {
             replyStr.replace("[LED_BLINK]", "");
             for (int i = 0; i < 6; i++) {
               digitalWrite(LED_PIN, !digitalRead(LED_PIN));
-              delay(200);
+              delay(180);
             }
           }
 
+          // 2. Parse LCD mood tags
+          if (replyStr.indexOf("[MOOD_ANGRY]") != -1) {
+            currentMood = 2;
+            replyStr.replace("[MOOD_ANGRY]", "");
+          } else if (replyStr.indexOf("[MOOD_LOVE]") != -1) {
+            currentMood = 3;
+            replyStr.replace("[MOOD_LOVE]", "");
+          } else {
+            currentMood = 0;
+            replyStr.replace("[MOOD_HAPPY]", "");
+          }
+
           replyStr.trim();
+          addTurn("model", replyStr);
           return replyStr;
         }
       }
@@ -206,6 +386,7 @@ String askGemini(String prompt) {
   }
   return "Sorry, I could not connect to the AI.";
 }
+
 void setup() {
   Serial.begin(115200);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
@@ -214,7 +395,12 @@ void setup() {
 
   lcd.init();
   lcd.backlight();
-  lcdPrint("Connecting WiFi", "Please wait...");
+  lcd.createChar(0, faceHappy);
+  lcd.createChar(1, faceThink);
+  lcd.createChar(2, faceAngry);
+  lcd.createChar(3, faceLove);
+
+  setLCD("Connecting WiFi", "Please wait...", 1);
 
   WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) {
@@ -222,32 +408,37 @@ void setup() {
     Serial.print(".");
   }
 
+  // Sync NTP Time
+  configTime(gmtOffset_sec, daylightOffset_sec, "pool.ntp.org", "time.nist.gov");
+
+  // Start mDNS so http://esp32bot.local works
+  if (MDNS.begin("esp32bot")) {
+    Serial.println("mDNS responder started: http://esp32bot.local");
+  }
+
   String ip = WiFi.localIP().toString();
   Serial.println("\nConnected! Open http://" + ip);
-  lcdPrint("Bot Ready! IP:", ip);
+  setLCD("Bot Ready!", ip + " (esp32bot.local)", 0);
 
-  // Route 1: Serve the phone web interface
   server.on("/", []() {
     server.send(200, "text/html", index_html);
   });
 
-  // Route 2: Handle chat prompt from phone
   server.on("/ask", []() {
     if (server.hasArg("msg")) {
       String msg = server.arg("msg");
-      lcdPrint("You:", msg);
-      delay(800);
-      lcdPrint("Thinking...", "");
+      setLCD("You:", msg, 0);
+      delay(600);
+      setLCD("Thinking...", "Asking Gemini...", 1);
 
       String reply = askGemini(msg);
-      lcdPrint("Bot:", reply);
+      setLCD("Bot:", reply, currentMood);
       server.send(200, "text/plain", reply);
     } else {
       server.send(400, "text/plain", "Missing msg");
     }
   });
 
-  // Route 3: Check physical button press
   server.on("/btn", []() {
     if (hardwareButtonPressed) {
       hardwareButtonPressed = false;
@@ -257,16 +448,37 @@ void setup() {
     }
   });
 
+  server.on("/clear", []() {
+    historyCount = 0;
+    setLCD("Memory Wiped!", "Ready for new chat", 0);
+    server.send(200, "text/plain", "Cleared");
+  });
+
   server.begin();
 }
 
 void loop() {
   server.handleClient();
+  updateLCDScroll();
 
-  // Check physical push button (active LOW)
-  if (digitalRead(BUTTON_PIN) == LOW && (millis() - lastDebounceTime > 500)) {
-    lastDebounceTime = millis();
-    hardwareButtonPressed = true;
-    lcdPrint("Listening...", "Speak into phone");
+  // Smart Push Button: Short tap = Listen, Hold 1.5s = Clear Memory
+  bool btnDown = (digitalRead(BUTTON_PIN) == LOW);
+
+  if (btnDown && !btnWasDown) {
+    btnWasDown = true;
+    btnDownTime = millis();
+    longPressHandled = false;
+  } else if (btnDown && btnWasDown && !longPressHandled) {
+    if (millis() - btnDownTime >= 1500) {
+      longPressHandled = true;
+      historyCount = 0;
+      setLCD("Memory Cleared!", "Hold detected", 0);
+    }
+  } else if (!btnDown && btnWasDown) {
+    btnWasDown = false;
+    if (!longPressHandled && (millis() - btnDownTime > 50)) {
+      hardwareButtonPressed = true;
+      setLCD("Listening...", "Speak into phone", 1);
+    }
   }
 }

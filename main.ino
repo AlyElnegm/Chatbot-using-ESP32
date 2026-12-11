@@ -25,7 +25,7 @@ const bool RELAY_ACTIVE_LOW = true;
 
 #define BUTTON_PIN 4
 #define LED_PIN 2
-#define BUZZER_PIN 25
+#define BUZZER_PIN 18
 #define SERVO_PIN 13
 
 // 4-Channel Relay Pins (IN1 to IN4)
@@ -280,12 +280,9 @@ void setAllRelays(bool on) {
 // Direct square-wave buzzer driver (~2 kHz) — avoids ESP32Servo PWM timer conflicts
 void playAlarmBeep(int beeps = 4) {
   for (int b = 0; b < beeps; b++) {
-    for (int i = 0; i < 360; i++) {
-      digitalWrite(BUZZER_PIN, HIGH);
-      delayMicroseconds(250);
-      digitalWrite(BUZZER_PIN, LOW);
-      delayMicroseconds(250);
-    }
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(200);
+    digitalWrite(BUZZER_PIN, LOW);
     delay(150);
   }
 }

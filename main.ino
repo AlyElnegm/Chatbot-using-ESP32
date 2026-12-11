@@ -6,6 +6,7 @@
 #include <ArduinoJson.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <ESP32Servo.h>
 #include <time.h>
 #include "secrets.h"
 
@@ -17,13 +18,20 @@ const String apiKey = GEMINI_API_KEY;
 // Timezone offset in seconds (Egypt Standard Time = UTC+2 = 7200s)
 const long gmtOffset_sec = 7200;
 const int daylightOffset_sec = 0;
+
+// Set to true if your relay turns ON when signal is LOW (most blue 5V modules)
+const bool RELAY_ACTIVE_LOW = true;
 // =================================================
 
 #define BUTTON_PIN 4
 #define LED_PIN 2
+#define BUZZER_PIN 25
+#define RELAY_PIN 26
+#define SERVO_PIN 13
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 WebServer server(80);
+Servo botServo;
 
 // Custom 5x8 LCD Pixel Icons (Moods)
 byte faceHappy[8] = {
@@ -43,13 +51,17 @@ byte faceLove[8] = {
   0b00100, 0b10001, 0b01110, 0b00000
 };
 
-int currentMood = 0; // 0 = Happy, 1 = Thinking, 2 = Angry, 3 = Love
+int currentMood = 0;
 
 // Scrolling LCD State
 String lcdLine1 = "";
 String lcdScrollText = "";
 int scrollPos = 0;
 unsigned long lastScrollTime = 0;
+
+// Timer & Alarm State
+bool timerActive = false;
+unsigned long timerEndMillis = 0;
 
 // Button State (Short Tap vs. 1.5s Long Press)
 volatile bool hardwareButtonPressed = false;
@@ -66,7 +78,6 @@ struct ChatTurn {
 ChatTurn chatHistory[MAX_HISTORY];
 int historyCount = 0;
 
-// Webpage with Continuous Loop Mode, Reliable TTS, and Typed Input
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
@@ -164,9 +175,7 @@ const char index_html[] PROGMEM = R"rawliteral(
       const utterance = new SpeechSynthesisUtterance(cleanText);
       if (selectedVoice) utterance.voice = selectedVoice;
       utterance.onend = () => {
-        if (autoListenAfter && loopEnabled) {
-          startListening();
-        }
+        if (autoListenAfter && loopEnabled) startListening();
       };
       window.speechSynthesis.speak(utterance);
     }
@@ -176,7 +185,6 @@ const char index_html[] PROGMEM = R"rawliteral(
       appendMsg("You", userText, "user");
       status.innerText = "ESP32 is thinking...";
 
-      // Stop continuous loop if user says goodbye/stop
       const lower = userText.toLowerCase();
       const stopLoop = lower.includes("stop listening") || lower === "stop" || lower.includes("goodbye");
       if (stopLoop && loopEnabled) {
@@ -245,7 +253,42 @@ const char index_html[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
-// Update LCD with custom mood icon on top-right and smooth scrolling on row 2
+void setRelay(bool on) {
+  if (RELAY_ACTIVE_LOW) {
+    digitalWrite(RELAY_PIN, on ? LOW : HIGH);
+  } else {
+    digitalWrite(RELAY_PIN, on ? HIGH : LOW);
+  }
+}
+
+void playAlarmBeep(int beeps = 4) {
+  for (int i = 0; i < beeps; i++) {
+    tone(BUZZER_PIN, 2200, 180);
+    delay(250);
+  }
+  noTone(BUZZER_PIN);
+}
+
+void servoWave() {
+  for (int i = 0; i < 2; i++) {
+    botServo.write(40);
+    delay(250);
+    botServo.write(140);
+    delay(250);
+  }
+  botServo.write(90);
+}
+
+void servoShakeNo() {
+  for (int i = 0; i < 3; i++) {
+    botServo.write(60);
+    delay(160);
+    botServo.write(120);
+    delay(160);
+  }
+  botServo.write(90);
+}
+
 void setLCD(String topText, String bottomText, int mood = -1) {
   if (mood >= 0 && mood <= 3) currentMood = mood;
   lcdLine1 = topText.substring(0, 14);
@@ -280,9 +323,7 @@ void updateLCDScroll() {
 
 String getFormattedTime() {
   struct tm timeinfo;
-  if (!getLocalTime(&timeinfo, 100)) {
-    return "Time unavailable";
-  }
+  if (!getLocalTime(&timeinfo, 100)) return "Time unavailable";
   char timeStr[64];
   strftime(timeStr, sizeof(timeStr), "%A, %B %d, %Y at %I:%M %p", &timeinfo);
   return String(timeStr);
@@ -316,17 +357,20 @@ String askGemini(String prompt) {
     https.addHeader("x-goog-api-key", apiKey);
 
     JsonDocument doc;
-
     String currentTime = getFormattedTime();
+
     JsonObject sysInst = doc["systemInstruction"].to<JsonObject>();
     JsonArray sysParts = sysInst["parts"].to<JsonArray>();
     sysParts.add<JsonObject>()["text"] =
       "You are a witty, sharp, slightly sassy AI companion running on an ESP32 microcontroller. "
       "Reply in 1 or 2 short, conversational sentences suitable for text-to-speech. "
       "Current local date and time: " + currentTime + ". "
-      "Hardware & Emotion Tags (append at the very end of your reply, never mention them aloud): "
-      "- Include [LED_ON] if asked to turn on the light/LED, [LED_OFF] to turn it off, or [LED_BLINK] to flash it. "
-      "- Always end with one mood tag matching your tone: [MOOD_HAPPY], [MOOD_ANGRY], or [MOOD_LOVE].";
+      "Hardware & Emotion Tags (append at the end of your reply, never speak them aloud): "
+      "- [LED_ON], [LED_OFF], or [LED_BLINK] for the onboard LED. "
+      "- [RELAY_ON] or [RELAY_OFF] when asked to turn on/off the relay, fan, or lamp. "
+      "- [SERVO_WAVE] to wave hello/goodbye, [SERVO_NO] to shake no, or [SERVO_ANGLE:X] (0-180) to point/move. "
+      "- [TIMER:SECONDS] when asked to set a timer/alarm (convert minutes to seconds, e.g. 2 min = [TIMER:120]), or [BEEP] for a quick alert. "
+      "- Always end with one mood tag: [MOOD_HAPPY], [MOOD_ANGRY], or [MOOD_LOVE].";
 
     JsonArray contents = doc["contents"].to<JsonArray>();
     for (int i = 0; i < historyCount; i++) {
@@ -349,7 +393,7 @@ String askGemini(String prompt) {
         if (replyText) {
           String replyStr = String(replyText);
 
-          // 1. Parse LED hardware commands
+          // 1. LED Controls
           if (replyStr.indexOf("[LED_ON]") != -1) {
             digitalWrite(LED_PIN, HIGH);
             replyStr.replace("[LED_ON]", "");
@@ -364,7 +408,53 @@ String askGemini(String prompt) {
             }
           }
 
-          // 2. Parse LCD mood tags
+          // 2. Relay Controls
+          if (replyStr.indexOf("[RELAY_ON]") != -1) {
+            setRelay(true);
+            replyStr.replace("[RELAY_ON]", "");
+          } else if (replyStr.indexOf("[RELAY_OFF]") != -1) {
+            setRelay(false);
+            replyStr.replace("[RELAY_OFF]", "");
+          }
+
+          // 3. Servo Controls
+          if (replyStr.indexOf("[SERVO_WAVE]") != -1) {
+            replyStr.replace("[SERVO_WAVE]", "");
+            servoWave();
+          } else if (replyStr.indexOf("[SERVO_NO]") != -1) {
+            replyStr.replace("[SERVO_NO]", "");
+            servoShakeNo();
+          }
+          int angleIdx = replyStr.indexOf("[SERVO_ANGLE:");
+          if (angleIdx != -1) {
+            int endIdx = replyStr.indexOf("]", angleIdx);
+            if (endIdx != -1) {
+              int angle = replyStr.substring(angleIdx + 13, endIdx).toInt();
+              angle = constrain(angle, 0, 180);
+              botServo.write(angle);
+              replyStr.remove(angleIdx, (endIdx - angleIdx) + 1);
+            }
+          }
+
+          // 4. Buzzer & Countdown Timer Controls
+          if (replyStr.indexOf("[BEEP]") != -1) {
+            replyStr.replace("[BEEP]", "");
+            playAlarmBeep(2);
+          }
+          int timerIdx = replyStr.indexOf("[TIMER:");
+          if (timerIdx != -1) {
+            int endIdx = replyStr.indexOf("]", timerIdx);
+            if (endIdx != -1) {
+              long seconds = replyStr.substring(timerIdx + 7, endIdx).toInt();
+              if (seconds > 0) {
+                timerActive = true;
+                timerEndMillis = millis() + (seconds * 1000UL);
+              }
+              replyStr.remove(timerIdx, (endIdx - timerIdx) + 1);
+            }
+          }
+
+          // 5. Mood Tags
           if (replyStr.indexOf("[MOOD_ANGRY]") != -1) {
             currentMood = 2;
             replyStr.replace("[MOOD_ANGRY]", "");
@@ -391,7 +481,14 @@ void setup() {
   Serial.begin(115200);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   pinMode(LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(RELAY_PIN, OUTPUT);
+
   digitalWrite(LED_PIN, LOW);
+  setRelay(false);
+
+  botServo.attach(SERVO_PIN);
+  botServo.write(90); // Center position
 
   lcd.init();
   lcd.backlight();
@@ -408,13 +505,8 @@ void setup() {
     Serial.print(".");
   }
 
-  // Sync NTP Time
   configTime(gmtOffset_sec, daylightOffset_sec, "pool.ntp.org", "time.nist.gov");
-
-  // Start mDNS so http://esp32bot.local works
-  if (MDNS.begin("esp32bot")) {
-    Serial.println("mDNS responder started: http://esp32bot.local");
-  }
+  MDNS.begin("esp32bot");
 
   String ip = WiFi.localIP().toString();
   Serial.println("\nConnected! Open http://" + ip);
@@ -428,7 +520,7 @@ void setup() {
     if (server.hasArg("msg")) {
       String msg = server.arg("msg");
       setLCD("You:", msg, 0);
-      delay(600);
+      delay(500);
       setLCD("Thinking...", "Asking Gemini...", 1);
 
       String reply = askGemini(msg);
@@ -460,6 +552,13 @@ void setup() {
 void loop() {
   server.handleClient();
   updateLCDScroll();
+
+  // Check background countdown timer / alarm
+  if (timerActive && (long)(millis() - timerEndMillis) >= 0) {
+    timerActive = false;
+    setLCD("TIME IS UP!", "Alarm triggered!", 2);
+    playAlarmBeep(6);
+  }
 
   // Smart Push Button: Short tap = Listen, Hold 1.5s = Clear Memory
   bool btnDown = (digitalRead(BUTTON_PIN) == LOW);

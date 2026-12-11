@@ -19,15 +19,20 @@ const String apiKey = GEMINI_API_KEY;
 const long gmtOffset_sec = 7200;
 const int daylightOffset_sec = 0;
 
-// Set to true if your relay turns ON when signal is LOW (most blue 5V modules)
+// Set to true if your relay turns ON when signal is LOW (standard 12VDC-SL-C optocoupler board)
 const bool RELAY_ACTIVE_LOW = true;
 // =================================================
 
 #define BUTTON_PIN 4
 #define LED_PIN 2
 #define BUZZER_PIN 25
-#define RELAY_PIN 26
 #define SERVO_PIN 13
+
+// 4-Channel Relay Pins (IN1 to IN4)
+#define RELAY1_PIN 26  // IN1 -> Fan
+#define RELAY2_PIN 27  // IN2 -> Lamp
+#define RELAY3_PIN 14  // IN3 -> Heater
+#define RELAY4_PIN 33  // IN4 -> Charger
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 WebServer server(80);
@@ -253,20 +258,36 @@ const char index_html[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
-void setRelay(bool on) {
+void setRelayChannel(int ch, bool on) {
+  int pin = -1;
+  if (ch == 1) pin = RELAY1_PIN;
+  else if (ch == 2) pin = RELAY2_PIN;
+  else if (ch == 3) pin = RELAY3_PIN;
+  else if (ch == 4) pin = RELAY4_PIN;
+  if (pin == -1) return;
+
   if (RELAY_ACTIVE_LOW) {
-    digitalWrite(RELAY_PIN, on ? LOW : HIGH);
+    digitalWrite(pin, on ? LOW : HIGH);
   } else {
-    digitalWrite(RELAY_PIN, on ? HIGH : LOW);
+    digitalWrite(pin, on ? HIGH : LOW);
   }
 }
 
+void setAllRelays(bool on) {
+  for (int i = 1; i <= 4; i++) setRelayChannel(i, on);
+}
+
+// Direct square-wave buzzer driver (~2 kHz) — avoids ESP32Servo PWM timer conflicts
 void playAlarmBeep(int beeps = 4) {
-  for (int i = 0; i < beeps; i++) {
-    tone(BUZZER_PIN, 2200, 180);
-    delay(250);
+  for (int b = 0; b < beeps; b++) {
+    for (int i = 0; i < 360; i++) {
+      digitalWrite(BUZZER_PIN, HIGH);
+      delayMicroseconds(250);
+      digitalWrite(BUZZER_PIN, LOW);
+      delayMicroseconds(250);
+    }
+    delay(150);
   }
-  noTone(BUZZER_PIN);
 }
 
 void servoWave() {
@@ -344,11 +365,17 @@ void addTurn(String role, String text) {
 }
 
 String askGemini(String prompt) {
-  addTurn("user", prompt);
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.reconnect();
+    delay(1000);
+  }
 
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(15);
+
   HTTPClient https;
+  https.setTimeout(15000);
 
   String url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
 
@@ -366,12 +393,18 @@ String askGemini(String prompt) {
       "Reply in 1 or 2 short, conversational sentences suitable for text-to-speech. "
       "Current local date and time: " + currentTime + ". "
       "Hardware & Emotion Tags (append at the end of your reply, never speak them aloud): "
-      "- [LED_ON], [LED_OFF], or [LED_BLINK] for the onboard LED. "
-      "- [RELAY_ON] or [RELAY_OFF] when asked to turn on/off the relay, fan, or lamp. "
-      "- [SERVO_WAVE] to wave hello/goodbye, [SERVO_NO] to shake no, or [SERVO_ANGLE:X] (0-180) to point/move. "
-      "- [TIMER:SECONDS] when asked to set a timer/alarm (convert minutes to seconds, e.g. 2 min = [TIMER:120]), or [BEEP] for a quick alert. "
-      "- Always end with one mood tag: [MOOD_HAPPY], [MOOD_ANGRY], or [MOOD_LOVE].";
+      "- [LED_ON], [LED_OFF], or [LED_BLINK] for the onboard indicator LED only. "
+      "- Relay channels: [RELAY1_ON]/[RELAY1_OFF] controls the fan (IN1), "
+      "[RELAY2_ON]/[RELAY2_OFF] controls the lamp (IN2), "
+      "[RELAY3_ON]/[RELAY3_OFF] controls the heater (IN3), "
+      "[RELAY4_ON]/[RELAY4_OFF] controls the charger (IN4), "
+      "and [ALL_RELAYS_ON]/[ALL_RELAYS_OFF] controls all relay devices. "
+      "- [SERVO_WAVE] to wave, [SERVO_NO] to shake no, or [SERVO_ANGLE:X] (0-180) to move. "
+      "- [TIMER:SECONDS] when asked to set a timer/alarm (e.g. 2 min = [TIMER:120]), or [BEEP] for an alert. "
+      "- Always end with one mood tag: [MOOD_HAPPY], [MOOD_ANGRY], or [MOOD_LOVE]. "
+      "STRICT RULE: NEVER output [LED_...], [RELAY...], [SERVO_...], or [TIMER:...] tags unless the user explicitly commands you to control that hardware.";
 
+    // Pack saved history + current prompt (only commit to history after success)
     JsonArray contents = doc["contents"].to<JsonArray>();
     for (int i = 0; i < historyCount; i++) {
       JsonObject msgObj = contents.add<JsonObject>();
@@ -379,12 +412,17 @@ String askGemini(String prompt) {
       JsonArray parts = msgObj["parts"].to<JsonArray>();
       parts.add<JsonObject>()["text"] = chatHistory[i].text;
     }
+    JsonObject newMsg = contents.add<JsonObject>();
+    newMsg["role"] = "user";
+    newMsg["parts"].to<JsonArray>().add<JsonObject>()["text"] = prompt;
 
     String requestBody;
     serializeJson(doc, requestBody);
 
     int httpCode = https.POST(requestBody);
-    if (httpCode > 0) {
+    Serial.println("HTTP Code: " + String(httpCode));
+
+    if (httpCode == 200) {
       String response = https.getString();
       JsonDocument responseDoc;
       if (!deserializeJson(responseDoc, response)) {
@@ -393,7 +431,7 @@ String askGemini(String prompt) {
         if (replyText) {
           String replyStr = String(replyText);
 
-          // 1. LED Controls
+          // 1. LED Controls (GPIO 2)
           if (replyStr.indexOf("[LED_ON]") != -1) {
             digitalWrite(LED_PIN, HIGH);
             replyStr.replace("[LED_ON]", "");
@@ -408,16 +446,29 @@ String askGemini(String prompt) {
             }
           }
 
-          // 2. Relay Controls
-          if (replyStr.indexOf("[RELAY_ON]") != -1) {
-            setRelay(true);
-            replyStr.replace("[RELAY_ON]", "");
-          } else if (replyStr.indexOf("[RELAY_OFF]") != -1) {
-            setRelay(false);
-            replyStr.replace("[RELAY_OFF]", "");
+          // 2. 4-Channel Relay Controls (IN1 - IN4)
+          for (int ch = 1; ch <= 4; ch++) {
+            String onTag = "[RELAY" + String(ch) + "_ON]";
+            String offTag = "[RELAY" + String(ch) + "_OFF]";
+            if (replyStr.indexOf(onTag) != -1) {
+              setRelayChannel(ch, true);
+              replyStr.replace(onTag, "");
+            }
+            if (replyStr.indexOf(offTag) != -1) {
+              setRelayChannel(ch, false);
+              replyStr.replace(offTag, "");
+            }
+          }
+          if (replyStr.indexOf("[ALL_RELAYS_ON]") != -1) {
+            setAllRelays(true);
+            replyStr.replace("[ALL_RELAYS_ON]", "");
+          }
+          if (replyStr.indexOf("[ALL_RELAYS_OFF]") != -1) {
+            setAllRelays(false);
+            replyStr.replace("[ALL_RELAYS_OFF]", "");
           }
 
-          // 3. Servo Controls
+          // 3. Servo Controls (GPIO 13)
           if (replyStr.indexOf("[SERVO_WAVE]") != -1) {
             replyStr.replace("[SERVO_WAVE]", "");
             servoWave();
@@ -436,7 +487,7 @@ String askGemini(String prompt) {
             }
           }
 
-          // 4. Buzzer & Countdown Timer Controls
+          // 4. Buzzer & Countdown Timer Controls (GPIO 25)
           if (replyStr.indexOf("[BEEP]") != -1) {
             replyStr.replace("[BEEP]", "");
             playAlarmBeep(2);
@@ -467,10 +518,16 @@ String askGemini(String prompt) {
           }
 
           replyStr.trim();
+
+          addTurn("user", prompt);
           addTurn("model", replyStr);
           return replyStr;
         }
       }
+    } else if (httpCode > 0) {
+      Serial.println("API Error Body: " + https.getString());
+    } else {
+      Serial.println("TLS/HTTP Error: " + https.errorToString(httpCode));
     }
     https.end();
   }
@@ -482,13 +539,18 @@ void setup() {
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   pinMode(LED_PIN, OUTPUT);
   pinMode(BUZZER_PIN, OUTPUT);
-  pinMode(RELAY_PIN, OUTPUT);
+
+  pinMode(RELAY1_PIN, OUTPUT);
+  pinMode(RELAY2_PIN, OUTPUT);
+  pinMode(RELAY3_PIN, OUTPUT);
+  pinMode(RELAY4_PIN, OUTPUT);
 
   digitalWrite(LED_PIN, LOW);
-  setRelay(false);
+  digitalWrite(BUZZER_PIN, LOW);
+  setAllRelays(false);
 
   botServo.attach(SERVO_PIN);
-  botServo.write(90); // Center position
+  botServo.write(90);
 
   lcd.init();
   lcd.backlight();
@@ -499,6 +561,7 @@ void setup() {
 
   setLCD("Connecting WiFi", "Please wait...", 1);
 
+  WiFi.setSleep(false);
   WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
@@ -520,7 +583,7 @@ void setup() {
     if (server.hasArg("msg")) {
       String msg = server.arg("msg");
       setLCD("You:", msg, 0);
-      delay(500);
+      delay(400);
       setLCD("Thinking...", "Asking Gemini...", 1);
 
       String reply = askGemini(msg);
@@ -553,14 +616,12 @@ void loop() {
   server.handleClient();
   updateLCDScroll();
 
-  // Check background countdown timer / alarm
   if (timerActive && (long)(millis() - timerEndMillis) >= 0) {
     timerActive = false;
     setLCD("TIME IS UP!", "Alarm triggered!", 2);
     playAlarmBeep(6);
   }
 
-  // Smart Push Button: Short tap = Listen, Hold 1.5s = Clear Memory
   bool btnDown = (digitalRead(BUTTON_PIN) == LOW);
 
   if (btnDown && !btnWasDown) {

@@ -9,6 +9,7 @@
 #include <ESP32Servo.h>
 #include <time.h>
 #include "secrets.h"
+#include "discord_logger.h"
 
 // ================= USER SETTINGS =================
 const char* ssid = WIFI_SSID;
@@ -584,6 +585,9 @@ void setup() {
       setLCD("Thinking...", "Asking Gemini...", 1);
 
       String reply = askGemini(msg);
+      sendDiscordLog(msg, reply);
+      setLCD("Bot:", reply, currentMood);
+      server.send(200, "text/plain", reply);
       setLCD("Bot:", reply, currentMood);
       server.send(200, "text/plain", reply);
     } else {
